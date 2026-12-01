@@ -19,7 +19,7 @@ ENV LD_LIBRARY_PATH=/opt/systemc/lib
 # Spike at the commit we used, with our changes applied
 COPY spike_changes /home/ubuntu/spike_changes
 RUN cd /home/ubuntu && git clone https://github.com/riscv-software-src/riscv-isa-sim.git \
-    && cd riscv-isa-sim && git checkout $(cat /home/ubuntu/spike_changes/spike_commit.txt) \
+    && cd riscv-isa-sim && git checkout $(tr -d "\r" < /home/ubuntu/spike_changes/spike_commit.txt) \
     && git submodule update --init --recursive \
     && git apply /home/ubuntu/spike_changes/spike_changes.patch \
     && mkdir build && cd build && ../configure --prefix=/home/ubuntu/spike-sc && make -j$(nproc)
