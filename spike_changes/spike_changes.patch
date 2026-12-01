@@ -1,0 +1,145 @@
+diff --git a/fesvr/htif.cc b/fesvr/htif.cc
+index ac5d8f5..b9c7b7f 100644
+--- a/fesvr/htif.cc
++++ b/fesvr/htif.cc
+@@ -490,3 +490,50 @@ EMUALTOR VERILOG PLUSARGS\n\
+ ", stdout);
+   fputs("\n" HTIF_USAGE_OPTIONS, stdout);
+ }
++
++void htif_t::run_begin()
++{
++  start();
++  sc_fromhost_cb = [this](reg_t x) { sc_fromhost_queue.push(x); };
++}
++
++void htif_t::run_poll()
++{
++  if (tohost_addr == 0)
++    return;
++
++  uint64_t tohost = 0;
++  try {
++    if ((tohost = from_target(mem.read_uint64(tohost_addr))) != 0)
++      mem.write_uint64(tohost_addr, target_endian<uint64_t>::zero);
++  } catch (mem_trap_t& t) {
++    bad_address("accessing tohost", t.get_tval());
++  }
++
++  try {
++    if (tohost != 0) {
++      command_t cmd(mem, tohost, sc_fromhost_cb);
++      device_list.handle_command(cmd);
++    }
++    device_list.tick();
++  } catch (mem_trap_t& t) {
++    std::stringstream tohost_hex;
++    tohost_hex << std::hex << tohost;
++    bad_address("host was accessing memory on behalf of target (tohost = 0x" + tohost_hex.str() + ")", t.get_tval());
++  }
++
++  try {
++    if (!sc_fromhost_queue.empty() && !mem.read_uint64(fromhost_addr)) {
++      mem.write_uint64(fromhost_addr, to_target(sc_fromhost_queue.front()));
++      sc_fromhost_queue.pop();
++    }
++  } catch (mem_trap_t& t) {
++    bad_address("accessing fromhost", t.get_tval());
++  }
++}
++
++int htif_t::run_end()
++{
++  stop();
++  return exit_code();
++}
+diff --git a/fesvr/htif.h b/fesvr/htif.h
+index 072b76e..23a68fb 100644
+--- a/fesvr/htif.h
++++ b/fesvr/htif.h
+@@ -13,6 +13,9 @@
+ #include <vector>
+ #include <cassert>
+ 
++#include <queue>
++#include <functional>
++
+ class htif_t : public chunked_memif_t
+ {
+  public:
+@@ -24,6 +27,13 @@ class htif_t : public chunked_memif_t
+   virtual void start();
+   virtual void stop();
+ 
++  // --- SystemC embedding: run() split into begin / poll / end ---
++  void run_begin();            // start() + set up fromhost callback
++  void run_poll();             // one pass of the run() loop, without idle()
++  int  run_end();              // stop() and return the exit code
++  std::queue<reg_t> sc_fromhost_queue;
++  std::function<void(reg_t)> sc_fromhost_cb;
++
+   // Cause the simulation to exit with the given exit code.
+   void htif_exit(int exit_code);
+ 
+diff --git a/riscv/cachesim.cc b/riscv/cachesim.cc
+index 24e87d3..8f7c10f 100644
+--- a/riscv/cachesim.cc
++++ b/riscv/cachesim.cc
+@@ -97,6 +97,14 @@ void cache_sim_t::print_stats()
+   std::cout << "Miss Rate:             " << mr << '%' << std::endl;
+ }
+ 
++#include <cstdio>
++#include <cstdlib>
++extern "C" { uint64_t g_now_ns = 0; }   // simulated time, set by the SystemC wrapper
++static FILE* mess_miss_log_file() {
++  static FILE* f = fopen(getenv("MISS_LOG") ? getenv("MISS_LOG") : "miss_log.txt", "w");
++  return f;
++}
++
+ uint64_t* cache_sim_t::check_tag(uint64_t addr)
+ {
+   size_t idx = (addr >> idx_shift) & (sets-1);
+@@ -132,6 +140,8 @@ void cache_sim_t::access(uint64_t addr, size_t bytes, bool store)
+   }
+ 
+   store ? write_misses++ : read_misses++;
++  if (miss_handler == NULL)   // last-level cache: this miss is a memory request
++    fprintf(mess_miss_log_file(), "%llu %c\n", (unsigned long long)g_now_ns, store ? 'W' : 'R');
+   if (log)
+   {
+     std::cerr << name << " "
+diff --git a/riscv/sim.cc b/riscv/sim.cc
+index 1e08490..9057e21 100644
+--- a/riscv/sim.cc
++++ b/riscv/sim.cc
+@@ -589,3 +589,11 @@ void sim_t::proc_reset(unsigned id)
+     }
+   }
+ }
++
++void sim_t::sc_begin()
++{
++  if (!debug && log)
++    set_procs_debug(true);
++  htif_t::set_expected_xlen(harts.begin()->second->get_isa().get_max_xlen());
++  run_begin();
++}
+diff --git a/riscv/sim.h b/riscv/sim.h
+index bd97edc..f66d99e 100644
+--- a/riscv/sim.h
++++ b/riscv/sim.h
+@@ -44,6 +44,13 @@ public:
+   ~sim_t() override;
+ 
+   int run();
++
++  // --- SystemC embedding ---
++  void sc_begin();                       // same setup as run(), then start()
++  void sc_step_one() { step(1); }        // execute exactly one instruction
++  void sc_poll() { run_poll(); }         // service tohost/fromhost
++  bool sc_finished() const { return should_exit(); }
++  int  sc_end() { return run_end(); }
+   void set_debug(bool value);
+   void set_histogram(bool value);
+   void add_device(reg_t addr, std::shared_ptr<abstract_device_t> dev);
